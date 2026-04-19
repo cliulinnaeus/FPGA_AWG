@@ -39,13 +39,17 @@ class Compiler():
                         # there are 6 regs per pulse, here the time reg is excluded 
                         # instead, the last reg of each page is used as the time reg for that channel
     PAGE_PTR_STEP = 1
-    NUM_CHANNELS = 7
+    LOOP_REG_PTR_STEP = 1    # loop count register pointer increment step size
 
 
-    def __init__(self, awg_prog):
+    def __init__(self, awg_prog, waveform_dir="./waveform_cfg", envelope_dir="./envelope_data", program_dir="./program_cfg"):
         self.awg_prog = awg_prog
+        self.waveform_dir = waveform_dir
+        self.envelope_dir = envelope_dir
+        self.program_dir = program_dir
         self._curr_reg_ptr = 1
         self._curr_page_ptr = 1
+        self._curr_loop_reg_ptr = 1    # loop count reg on page 0. idx 0 is hard wired to 0
         # assumes all channels of QickProgram are the same generator, pick 0th gen, get samps_per_clk
         # samps_per_clk is default 16
         self.samps_per_clk = self.awg_prog.soccfg['gens'][0]['samps_per_clk']
@@ -63,7 +67,37 @@ class Compiler():
         # pulse style look up table (const, arb, buffer). key: pulse name, value: style
         # this is used by the scheduler to determine whether the pulse needs to use special addr register
         self.pulse_style_LUT = {}
+        
+        # loop register look up table. key: loop id, value: register number on page 0
+        self.loop_count_reg_LUT = {}
 
+        # schedule obj to be instantiated by self.compile
+        self.scheduler = None
+
+        # stack to keep track of loop body time
+        self.loop_stack = []
+
+        self.board_name = self.awg_prog.soccfg['board']
+        if self.board_name == 'RFSoC4x2':
+            self.NUM_CHANNELS = 2
+        elif self.board_name == 'ZCU111':
+            self.NUM_CHANNELS = 7
+
+        # get tprocessor freq in MHz (sets pulse start time)
+        # RFSoC4x2: 409.6; ZCU111: 384
+        self.f_time = self.awg_prog.soccfg['tprocs'][0]['f_time']
+        # get generator freq in MHz
+        # RFSoC4x2: 614.4; ZCU111: 384
+        self.f_fabric = self.awg_prog.soccfg['gens'][0]['f_fabric']
+
+
+    @staticmethod
+    def is_float(s):
+        try:
+            float(s)
+            return True
+        except ValueError:
+            return False
 
 
     def tokenize(self, prog_line):
@@ -152,7 +186,7 @@ class Compiler():
                 self.list_all_pulses(tokens_set, self.tokenize(t))
             else:
                 # if t is a number, this means to wait, so don't save it in the set
-                if not t.isnumeric() and t != "loop":
+                if not Compiler.is_float(t) and t != "loop":
                     tokens_set.add(t)
 
 
@@ -163,10 +197,26 @@ class Compiler():
         increment page pointer
         """
         if self._curr_reg_ptr + Compiler.REG_PTR_STEP >= Compiler.NUM_REG:
-            self._curr_reg_ptr = 1
-            self._step_page_ptr()
+            # current page is full; advance if another page exists, otherwise stay so next alloc will guard/error
+            if self._curr_page_ptr + Compiler.PAGE_PTR_STEP > Compiler.NUM_PAGE:
+                self._curr_reg_ptr = Compiler.NUM_REG
+            else:
+                self._curr_reg_ptr = 1
+                self._step_page_ptr()
         else:
             self._curr_reg_ptr  = self._curr_reg_ptr + Compiler.REG_PTR_STEP
+
+
+    def _step_loop_reg_ptr(self):
+        """
+        if next register exceeds the number of registers per page on page 0, 
+        increment page pointer
+        """
+        if self._curr_loop_reg_ptr + Compiler.LOOP_REG_PTR_STEP >= Compiler.NUM_REG:
+            # no more room; leave pointer at sentinel so next allocation hits the guard
+            self._curr_loop_reg_ptr = Compiler.NUM_REG
+        else:
+            self._curr_loop_reg_ptr += Compiler.LOOP_REG_PTR_STEP
 
 
     def _step_page_ptr(self):
@@ -176,6 +226,75 @@ class Compiler():
         if self._curr_page_ptr + Compiler.PAGE_PTR_STEP > Compiler.NUM_PAGE:
             raise RuntimeError(f"Compilation Error: No available registers left (page: {self._curr_page_ptr}, reg: {self._curr_reg_ptr})")
         self._curr_page_ptr = self._curr_page_ptr + Compiler.PAGE_PTR_STEP
+
+
+    """
+    ----------------------------------
+    Loop handling functions:
+    When a loop start event is received:
+        1. load loop count to register
+        2. mark which regsiter is used for this loop id
+    When a loop end event is received:
+        1. load register number for this loop id
+        2. call loopnz
+
+    This does not free up used loop registers after loop ends!
+    The bet is that no body uses up all loop registers in page 0 in a single program
+    ----------------------------------
+    """
+
+    def start_loop(self, loop_start_event):
+        """
+        handle loop start event
+        1. load loop count to register
+        2. mark which regsiter is used for this loop id
+        """
+        if self._curr_loop_reg_ptr >= Compiler.NUM_REG:
+            raise RuntimeError("No available loop registers left...")
+
+        id = loop_start_event["id"]
+        count = loop_start_event["count"]
+        ch = loop_start_event["ch"]
+        r_count = self._curr_loop_reg_ptr   # count register
+        self.loop_count_reg_LUT[id] = r_count # save the loop id and its associated register number
+        self.awg_prog.safe_regwi(0, r_count, count - 1, comment=f'Loop_{id} count = {count}') # load reg value
+        # step loop reg pointer
+        self._step_loop_reg_ptr()
+        # reset both the generator clock and scheduler's time tracker to 0
+        # need to convert to clk cycle based on the processor clock (wait time)
+        curr_time_in_clk_cycle = self.awg_prog.soccfg.us2cycles(self._ns2us(self.scheduler.curr_times[ch]))
+        self.awg_prog.synci(curr_time_in_clk_cycle)
+        self.awg_prog.label(f"LOOP_{id}")
+        # push a frame onto the loop stack to calculate the time of the body of the loop
+        # self.loop_stack.append({"id": id, "reg": r_count, 
+        #                         "entry_time": self.scheduler.curr_times[ch], "body_time": 0})
+        self.scheduler.curr_times[ch] = 0
+
+    
+    def end_loop(self, loop_end_event):
+        """
+        handle loop end event
+        1. load register number for this loop id
+        2. call loopnz 
+        """
+        id = loop_end_event["id"]
+        count = loop_end_event["count"]
+        ch = loop_end_event["ch"]
+        
+        # loop_frame = self.loop_stack.pop()
+        # if loop_frame:
+
+
+
+        # reset the generator clock and scheduler's time tracker to 0
+        curr_time_in_clk_cycle = self.awg_prog.soccfg.us2cycles(self._ns2us(self.scheduler.curr_times[ch]))
+        self.awg_prog.synci(curr_time_in_clk_cycle)
+        self.scheduler.curr_times[ch] = 0
+
+
+        # loop back and decrement counter
+        r_count = self.loop_count_reg_LUT[id]   # count register
+        self.awg_prog.loopnz(0, r_count, f"LOOP_{id}") # call loopnz
 
 
     def compile(self, prog_name):
@@ -216,15 +335,27 @@ class Compiler():
         self.awg_prog.synci(200)
 
         # run the scheduler to generate asm code for running pulses according to prog structure
-        scheduler = Scheduler(self, tokens_dict)
-        scheduler_generator = scheduler.schedule_next()
-        for fire_pulse_params in scheduler_generator:
-            [ch, start_time, pulse_name] = fire_pulse_params
-            self.fire_pulse(ch, start_time, pulse_name)
+        self.scheduler = Scheduler(self, tokens_dict)
+        scheduler_generator = self.scheduler.schedule_next()
+
+        for event in scheduler_generator:
+
+            # handle loop_start, loop_end, pulse seprately
+            if event["kind"] == "loop_start":
+                self.start_loop(event)
+
+            elif event["kind"] == "loop_end":
+                self.end_loop(event)
+        
+            elif event["kind"] == "pulse":
+                ch, start_time, pulse_name = event["ch"], event["time"], event["name"]
+                # this time is in 
+                self.fire_pulse(ch, start_time, pulse_name)
 
         self.awg_prog.end()
 
-
+    def _ns2us(self, time_in_ns):
+        return time_in_ns / 1000
 
     def fire_pulse(self, ch, start_time, pulse_name):
         """
@@ -248,8 +379,9 @@ class Compiler():
         
         mc_reg = pulse_reg_ptr + 4
         time_reg = pulse_reg_ptr + 5
-
-        p.safe_regwi(pulse_page_ptr, time_reg, start_time, comment=f'time = {start_time}')       
+        # convert to us to cycle based on the wait time clock
+        start_time_in_clkcycle = p.soccfg.us2cycles(self._ns2us(start_time))
+        p.safe_regwi(pulse_page_ptr, time_reg, start_time_in_clkcycle, comment=f'time = {start_time} ns')       
         
         ch_number = int(ch[-1])
         p.set(ch_number, pulse_page_ptr, freq_reg, phase_reg, addr_reg, gain_reg, mc_reg, time_reg)
@@ -261,8 +393,16 @@ class Compiler():
         It allocates freq, phase, gain, phrst, mode, outsel, stdysel, and load memory data to
         addr of every ch (all channels 0-7), it does not populate the t register 
         """
+        # guard: ensure there is room for another 6-register block before writing
+        if (self._curr_page_ptr > Compiler.NUM_PAGE or
+            (self._curr_page_ptr == Compiler.NUM_PAGE and
+             self._curr_reg_ptr + Compiler.REG_PTR_STEP - 1 >= Compiler.NUM_REG)):
+            raise RuntimeError(f"Compilation Error: No available registers left (page: {self._curr_page_ptr}, reg: {self._curr_reg_ptr})")
+
         p = self.awg_prog
-        pulse_name = pulse_cfg["name"]
+        pulse_name = pulse_cfg.get("name") or pulse_cfg.get("pulse_name")
+        if pulse_name is None:
+            raise RuntimeError("Pulse config must have a 'name' or 'pulse_name' field")
         style = pulse_cfg["style"]
         freq = p.freq2reg(f=pulse_cfg["freq"])
         phase = p.deg2reg(deg=pulse_cfg["phase"])
@@ -271,7 +411,10 @@ class Compiler():
         mode = pulse_cfg.get("mode")
         outsel = pulse_cfg.get("outsel")
         stdysel = pulse_cfg.get("stdysel")
-        length = pulse_cfg["length"]        # length in number of clock cycles (2.6ns)
+        length_in_ns = pulse_cfg["length"]        # length in ns
+        # convert ns to number of clk cycles of generator frequency. hard coded to be ch0
+        # If gen_ch or ro_ch is specified, uses that generator/readout channel’s fabric clock. i.e. pulse length
+        length_in_clkcycle = p.soccfg.us2cycles(self._ns2us(length_in_ns), gen_ch=0)
         i_data_name = pulse_cfg.get("i_data_name")
         q_data_name = pulse_cfg.get("q_data_name")
         if i_data_name is not None:
@@ -296,12 +439,12 @@ class Compiler():
             # use addr 0 if style is const
             addr_reg = 0
             # make the mode code
-            mc = self._get_mode_code(phrst=phrst, stdysel=stdysel, mode=mode, outsel="dds", length=length)
-            p.safe_regwi(self._curr_page_ptr, self._curr_reg_ptr + 4, mc, comment=f'phrst| stdysel | mode | | outsel = 0b{mc//2**16:>05b} | length = {mc % 2**16} ')
+            mc = self._get_mode_code(phrst=phrst, stdysel=stdysel, mode=mode, outsel="dds", length=length_in_clkcycle)
+            p.safe_regwi(self._curr_page_ptr, self._curr_reg_ptr + 4, mc, comment=f'phrst| stdysel | mode | | outsel = 0b{mc//2**16:>05b} | length(cc) = {mc % 2**16} | length(ns) = {length_in_ns}')
         elif style == 'arb':
             # add evelope to all channels that uses this pulse
             # for a single pulse on different ch, every ch has a different addr
-            for ch in range(Compiler.NUM_CHANNELS):
+            for ch in range(self.NUM_CHANNELS):
                 # add_envelope will round data elements to integers
                 # this line calculates the memory addr for each ch
                 p.add_envelope(ch=ch, name=pulse_name, idata=i_data, qdata=q_data)
@@ -314,9 +457,9 @@ class Compiler():
     
             # make the mode code
             mc = self._get_mode_code(phrst=phrst, stdysel=stdysel, mode=mode, outsel=outsel, length=env_length)
-            p.safe_regwi(self._curr_page_ptr, self._curr_reg_ptr + 4, mc, comment=f'phrst| stdysel | mode | | outsel = 0b{mc//2**16:>05b} | length = {mc % 2**16} ')
+            p.safe_regwi(self._curr_page_ptr, self._curr_reg_ptr + 4, mc, comment=f'phrst| stdysel | mode | | outsel = 0b{mc//2**16:>05b} | length(cc) = {mc % 2**16} ')
 
-        # add flat envelope to allow pulse length not equal to a multiple of one clk cycle (2.6ns)
+        # add flat envelope to allow pulse length not equal to a multiple of one clk cycle
         elif style == 'buffer':
             # 
             pass 
@@ -353,8 +496,7 @@ class Compiler():
         """
         Load program.json to a dict
         """
-        #directory_path = FPGA_AWG.program_dir_path
-        directory_path = "./program_cfg"
+        directory_path = self.program_dir
         file_path = os.path.join(directory_path, prog_name + '.json').replace('\\', '/')
         with open(file_path, 'rb') as file:
             prog_cfg = json.load(file)
@@ -366,8 +508,7 @@ class Compiler():
         """
         Load env data (.csv) to a python list
         """
-        #directory_path = FPGA_AWG.envelope_dir_path
-        directory_path = "./envelope_data"
+        directory_path = self.envelope_dir
         file_path = os.path.join(directory_path, env_name + '.csv').replace('\\', '/')
         envelope = []
         # Open the CSV file in read mode
@@ -384,8 +525,7 @@ class Compiler():
         """
         read pulse.json and load it into a dictionary
         """
-        #directory_path = FPGA_AWG.waveform_dir_path
-        directory_path = "./waveform_cfg"
+        directory_path = self.waveform_dir
         file_path = os.path.join(directory_path, pulse_name + '.json').replace('\\', '/')
         with open(file_path, 'rb') as file:
             pulse_cfg = json.load(file)
@@ -395,10 +535,14 @@ class Compiler():
     def reset(self):
         self._curr_reg_ptr = 1
         self._curr_page_ptr = 1
+        self._curr_loop_reg_ptr = 1
         self.reg_LUT = {}
         self.page_LUT = {}
         self.pulse_length_LUT = {}
         self.pulse_style_LUT = {}
+        self.loop_count_reg_LUT = {}
+        self.scheduler = None
+        self.loop_stack = []
 
     
     def _get_mode_code(self, length, mode=None, outsel=None, stdysel=None, phrst=None):
@@ -481,6 +625,8 @@ class Scheduler():
         for ch, tokens in self.tokens_dict.items():
             self.gen_dict[ch] = self.next_pulse(tokens)
 
+        self._loop_id = 0
+
     
     def schedule_next(self):
         """
@@ -499,31 +645,35 @@ class Scheduler():
         
         """
         q = PriorityQueue()
-        for ch, next_pulse_gen in self.gen_dict.items():
-            # enqueue the first token that's not a wait time, which is a pulse name
-            for token in next_pulse_gen:                
-                if token.isnumeric():    # if it's a number, it's a wait time
-                    self.curr_times[ch] += int(token)
-                else:    # if it's a pulse name
-                    q.put((self.curr_times[ch], (ch, token)))
-                    break        
-        while True:
-            # get the earliest pulse (q.get() returns (prio, item))
-            (ch, pulse_name) = q.get()[1]
-            # yield channel, start time, pulse name
-            yield [ch, self.curr_times[ch], pulse_name]
-            # update new pulse start time
-            self.curr_times[ch] += self.compiler.pulse_length_LUT[pulse_name]            
-
-            # on the current channel enqueue the first token that's not a wait time, which is a pulse name
-            for token in self.gen_dict[ch]:                
-                if token.isnumeric():    # if it's a number, it's a wait time
-                    self.curr_times[ch] += int(token)
-                else:    # if it's a pulse name
-                    q.put((self.curr_times[ch], (ch, token)))
+        def prime_channel(ch):
+            # enqueue the first event that's not a wait time, which is a pulse name or loop
+            for ev in self.gen_dict[ch]:
+                if ev["kind"] == "wait":
+                    self.curr_times[ch] += ev["value"]
+                else:
+                    q.put((self.curr_times[ch], ch, ev))
                     break
-            if q.empty():
-                break
+ 
+        for ch in self.gen_dict:
+            # store the first pulse of each channel to the priority queue
+            prime_channel(ch)
+
+        while not q.empty():
+            # get the earliest event
+            ts, ch, ev = q.get()
+            if ev["kind"] == "pulse":
+                self.curr_times[ch] = ts + self.compiler.pulse_length_LUT[ev["name"]]
+                yield {"kind": "pulse", "ch": ch, "time": ts, "name": ev["name"]}
+            elif ev["kind"] == "loop_start":
+                yield {"kind": "loop_start", "ch": ch, "time": ts,
+                   "id": ev["id"], "count": ev["count"]}
+            # loop_start does not change time
+            elif ev["kind"] == "loop_end":
+                yield {"kind": "loop_end", "ch": ch, "time": ts,
+                   "id": ev["id"], "count": ev["count"]}
+            # loop_end does not change time
+
+            prime_channel(ch)
 
                     
     def next_token(self, line_token_lst): 
@@ -533,7 +683,11 @@ class Scheduler():
         for token in line_token_lst:
             yield token
 
-    def next_pulse(self, tokens):
+    def _new_loop_id(self):
+        self._loop_id += 1
+        return self._loop_id
+        
+    def next_pulse(self, tokens, depth=0):
         """
         Gives the next pulse for just one channel. Unwraps nested loops
         uses yield instead of return so that the for loop can be continued
@@ -542,16 +696,22 @@ class Scheduler():
         tokens = iter(tokens)
 
         for t in tokens:
+            
             if t == "loop":
                 # make generator step next to get loop_count
                 loop_count = int(next(tokens))
-                # loop body should be a string rep of list
+
+                # tokennize the loop body
                 loop_body_tokens = self.compiler.tokenize(next(tokens))
-                # use yield instead of return so that for loop can be continued
-                for _ in range(loop_count):
-                    yield from self.next_pulse(loop_body_tokens)
+                # increment loop id
+                loop_id = self._new_loop_id()
+                yield {"kind": "loop_start", "id": loop_id, "count": loop_count}
+                yield from self.next_pulse(loop_body_tokens, depth + 1)
+                yield {"kind": "loop_end", "id": loop_id, "count": loop_count, "depth": depth}
+            elif Compiler.is_float(t):
+                yield {"kind": "wait", "value": float(t)}
             else:
                 # handle pulse 
-                yield t
+                yield {"kind": "pulse", "name": t}
 
         

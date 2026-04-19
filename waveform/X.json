@@ -1,5 +1,5 @@
 {
-    "pulse_name": "X",
+    "name": "X",
     "style": "const",
     "freq": 500,
     "gain": 30000,
