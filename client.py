@@ -12,9 +12,10 @@ class Client():
         self.port = None        # 8080 by default
 
     
-    def connect(self, host, port):
+    def connect(self, host, port, timeout=30):
         try:
             self.client_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.client_socket.settimeout(timeout)
             self.client_socket.connect((host, port))
             self.host = host
             self.port = port
@@ -103,7 +104,7 @@ class Client():
 
     def receive_server_ack(self):
         ack = self._receive_string()
+        if ack is None:
+            raise ConnectionError("Lost connection to server (no ack received)")
         print(ack)
-
-             
-        
+        return ack

@@ -130,6 +130,7 @@ class FPGA_AWG(Server):
         while True:
             try:
                 conn, addr = self.server_socket.accept()
+                conn.settimeout(60)
                 print(f"Connected by {addr}")
 
                 # loop to process commands 
@@ -231,8 +232,9 @@ class FPGA_AWG(Server):
 
     def upload_waveform_cfg(self, conn):
         if self.state != "listening":
+            self.discard_string(conn)
+            self.discard_file(conn)
             msg = f"Can't receive file: current AWG state is {self.state}."
-            self.empty_recv_buffer(conn)
             self._send_server_ack(conn, msg)
             return
         name = self.receive_string(conn)
@@ -247,8 +249,9 @@ class FPGA_AWG(Server):
 
     def upload_envelope_data(self, conn):
         if self.state != "listening":
+            self.discard_string(conn)
+            self.discard_file(conn)
             msg = f"Can't receive file: current AWG state is {self.state}."
-            self.empty_recv_buffer(conn)
             self._send_server_ack(conn, msg)
             return
 
@@ -264,9 +267,9 @@ class FPGA_AWG(Server):
     # upload the program config 
     def upload_program(self, conn):
         if self.state != "listening":
+            self.discard_string(conn)
+            self.discard_file(conn)
             msg = f"Can't receive file: current AWG state is {self.state}."
-            # TODO: need to empty recv buffer here 
-            self.empty_recv_buffer(conn)
             self._send_server_ack(conn, msg)
             return
         
