@@ -42,8 +42,11 @@ class Compiler():
     LOOP_REG_PTR_STEP = 1    # loop count register pointer increment step size
 
 
-    def __init__(self, awg_prog):
+    def __init__(self, awg_prog, waveform_dir="./waveform_cfg", envelope_dir="./envelope_data", program_dir="./program_cfg"):
         self.awg_prog = awg_prog
+        self.waveform_dir = waveform_dir
+        self.envelope_dir = envelope_dir
+        self.program_dir = program_dir
         self._curr_reg_ptr = 1
         self._curr_page_ptr = 1
         self._curr_loop_reg_ptr = 1    # loop count reg on page 0. idx 0 is hard wired to 0
@@ -397,7 +400,9 @@ class Compiler():
             raise RuntimeError(f"Compilation Error: No available registers left (page: {self._curr_page_ptr}, reg: {self._curr_reg_ptr})")
 
         p = self.awg_prog
-        pulse_name = pulse_cfg["name"]
+        pulse_name = pulse_cfg.get("name") or pulse_cfg.get("pulse_name")
+        if pulse_name is None:
+            raise RuntimeError("Pulse config must have a 'name' or 'pulse_name' field")
         style = pulse_cfg["style"]
         freq = p.freq2reg(f=pulse_cfg["freq"])
         phase = p.deg2reg(deg=pulse_cfg["phase"])
@@ -491,8 +496,7 @@ class Compiler():
         """
         Load program.json to a dict
         """
-        #directory_path = FPGA_AWG.program_dir_path
-        directory_path = "./program_cfg"
+        directory_path = self.program_dir
         file_path = os.path.join(directory_path, prog_name + '.json').replace('\\', '/')
         with open(file_path, 'rb') as file:
             prog_cfg = json.load(file)
@@ -504,8 +508,7 @@ class Compiler():
         """
         Load env data (.csv) to a python list
         """
-        #directory_path = FPGA_AWG.envelope_dir_path
-        directory_path = "./envelope_data"
+        directory_path = self.envelope_dir
         file_path = os.path.join(directory_path, env_name + '.csv').replace('\\', '/')
         envelope = []
         # Open the CSV file in read mode
@@ -522,8 +525,7 @@ class Compiler():
         """
         read pulse.json and load it into a dictionary
         """
-        #directory_path = FPGA_AWG.waveform_dir_path
-        directory_path = "./waveform_cfg"
+        directory_path = self.waveform_dir
         file_path = os.path.join(directory_path, pulse_name + '.json').replace('\\', '/')
         with open(file_path, 'rb') as file:
             pulse_cfg = json.load(file)
@@ -533,10 +535,14 @@ class Compiler():
     def reset(self):
         self._curr_reg_ptr = 1
         self._curr_page_ptr = 1
+        self._curr_loop_reg_ptr = 1
         self.reg_LUT = {}
         self.page_LUT = {}
-        self.pulse_length_LUT = {} # saves pulse length in ns under name
+        self.pulse_length_LUT = {}
         self.pulse_style_LUT = {}
+        self.loop_count_reg_LUT = {}
+        self.scheduler = None
+        self.loop_stack = []
 
     
     def _get_mode_code(self, length, mode=None, outsel=None, stdysel=None, phrst=None):

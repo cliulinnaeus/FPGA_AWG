@@ -48,7 +48,10 @@ class FPGA_AWG(Server):
         self.soccfg = self.soc
         self.awg_prog = AWGProgram(self.soccfg, self.soc)
         self.trig_mode = "internal"  # defaults this to internal 
-        self.compiler = Compiler(self.awg_prog)        
+        self.compiler = Compiler(self.awg_prog,
+                                 waveform_dir=FPGA_AWG.waveform_dir_path,
+                                 envelope_dir=FPGA_AWG.envelope_dir_path,
+                                 program_dir=FPGA_AWG.program_dir_path)
         
 
     def _load_files_to_lst(self, dir_path):
@@ -229,8 +232,9 @@ class FPGA_AWG(Server):
     def upload_waveform_cfg(self, conn):
         if self.state != "listening":
             msg = f"Can't receive file: current AWG state is {self.state}."
+            self.empty_recv_buffer(conn)
             self._send_server_ack(conn, msg)
-            return 
+            return
         name = self.receive_string(conn)
         # filename is not used here 
         filename = self.receive_file(conn, FPGA_AWG.waveform_dir_path, name=name)            # save the config file to disk; filename does not contain abs path
@@ -244,8 +248,9 @@ class FPGA_AWG(Server):
     def upload_envelope_data(self, conn):
         if self.state != "listening":
             msg = f"Can't receive file: current AWG state is {self.state}."
+            self.empty_recv_buffer(conn)
             self._send_server_ack(conn, msg)
-            return 
+            return
 
         name = self.receive_string(conn)
         filename = self.receive_file(conn, FPGA_AWG.envelope_dir_path, name=name, file_type=".csv")
@@ -513,7 +518,10 @@ class FPGA_AWG(Server):
         # self.soc.stop_tproc()
         # reset awg program
         self.awg_prog = AWGProgram(self.soccfg, self.soc)
-        self.compiler = Compiler(self.awg_prog)
+        self.compiler = Compiler(self.awg_prog,
+                                 waveform_dir=FPGA_AWG.waveform_dir_path,
+                                 envelope_dir=FPGA_AWG.envelope_dir_path,
+                                 program_dir=FPGA_AWG.program_dir_path)
         self.set_state("listening")
         msg = f"Program is stopped. Server resumes listening..."
         self._send_server_ack(conn, msg)
@@ -528,8 +536,8 @@ class FPGA_AWG(Server):
         self.waveform_lst.clear()
         self.envelope_lst.clear()
         self.program_lst.clear()
-        self.server.stop()
-        self.set_status("shutdown")
+        self.server_socket.close()
+        self.set_state("shutdown")
         print("AWG shutdown.")
     
     

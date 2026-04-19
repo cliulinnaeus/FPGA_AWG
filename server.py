@@ -112,7 +112,7 @@ class Server():
         try:
             conn.settimeout(0.1)
             while True:
-                data = sock.recv(4096)
+                data = conn.recv(Server.buffer_size)
                 if not data:
                     break
         except socket.timeout:
